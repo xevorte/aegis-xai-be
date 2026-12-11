@@ -21,6 +21,7 @@ from imblearn.over_sampling import SMOTENC
 from imblearn.pipeline import Pipeline as ImbPipeline
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -121,26 +122,109 @@ def score_block(name: str, y_true: pd.Series, probabilities: np.ndarray, thresho
     return block
 
 
-def smote_pipeline(model):
-    return ImbPipeline(
-        steps=[
-            (
-                "smote",
-                SMOTENC(
-                    categorical_features=CATEGORICAL_INDICES,
-                    sampling_strategy=SMOTE_SAMPLING_STRATEGY,
-                    random_state=RANDOM_STATE,
-                ),
+def smote_pipeline(model, with_scaler: bool = False):
+    steps = [
+        (
+            "smote",
+            SMOTENC(
+                categorical_features=CATEGORICAL_INDICES,
+                sampling_strategy=SMOTE_SAMPLING_STRATEGY,
+                random_state=RANDOM_STATE,
             ),
-            ("model", model),
-        ]
-    )
+        ),
+    ]
+    if with_scaler:
+        steps.append(("scaler", StandardScaler()))
+    steps.append(("model", model))
+    return ImbPipeline(steps=steps)
 
 
-def tune_model(name: str, estimator, parameter_grid: dict, X_train: pd.DataFrame, y_train: pd.Series):
+def split_class_summary(y_series: pd.Series) -> dict:
+    n_total = int(len(y_series))
+    n_pos = int((y_series == 1).sum())
+    n_neg = n_total - n_pos
+    return {
+        "class_0": n_neg,
+        "class_1": n_pos,
+        "total": n_total,
+        "minority_pct": round((n_pos / n_total) * 100.0, 2) if n_total else 0.0,
+    }
+
+
+def compute_fold_class_distribution(X_train_df: pd.DataFrame, y_train_series: pd.Series) -> list[dict]:
+    """Compute exact class distribution per Stratified 5-Fold split (before and after SMOTENC)."""
+    skf = StratifiedKFold(CV_SPLITS, shuffle=True, random_state=RANDOM_STATE)
+    folds = []
+    for fold_idx, (tr_idx, va_idx) in enumerate(skf.split(X_train_df, y_train_series), start=1):
+        y_tr = y_train_series.iloc[tr_idx]
+        y_va = y_train_series.iloc[va_idx]
+        before = split_class_summary(y_tr)
+        # SMOTENC(sampling_strategy=0.5) increases minority class to int(n_majority * 0.5)
+        n_pos_after = int(before["class_0"] * SMOTE_SAMPLING_STRATEGY)
+        n_total_after = before["class_0"] + n_pos_after
+        after = {
+            "class_0": before["class_0"],
+            "class_1": n_pos_after,
+            "total": n_total_after,
+            "minority_pct": round((n_pos_after / n_total_after) * 100.0, 2),
+        }
+        folds.append(
+            {
+                "fold": fold_idx,
+                "train_before_smote": before,
+                "train_after_smote": after,
+                "val_fold": split_class_summary(y_va),
+            }
+        )
+    return folds
+
+
+def bootstrap_ci(
+    y_true: pd.Series | np.ndarray,
+    probabilities: np.ndarray,
+    threshold: float,
+    n_bootstrap: int = 1000,
+    seed: int = RANDOM_STATE,
+) -> dict:
+    """Compute 95% percentile bootstrap confidence intervals on the test set."""
+    rng = np.random.default_rng(seed)
+    y_arr = np.asarray(y_true, dtype=int)
+    p_arr = np.asarray(probabilities, dtype=float)
+    n = len(y_arr)
+    samples = {k: [] for k in ("accuracy", "precision", "recall", "f1_score", "roc_auc", "pr_auc", "brier_score", "ece")}
+    for _ in range(n_bootstrap):
+        idx = rng.integers(0, n, size=n)
+        yb = y_arr[idx]
+        pb = p_arr[idx]
+        if yb.min() == yb.max():
+            continue
+        pred = (pb >= threshold).astype(int)
+        samples["accuracy"].append(float(accuracy_score(yb, pred)))
+        samples["precision"].append(float(precision_score(yb, pred, zero_division=0)))
+        samples["recall"].append(float(recall_score(yb, pred, zero_division=0)))
+        samples["f1_score"].append(float(f1_score(yb, pred, zero_division=0)))
+        samples["roc_auc"].append(float(roc_auc_score(yb, pb)))
+        samples["pr_auc"].append(float(average_precision_score(yb, pb)))
+        samples["brier_score"].append(float(brier_score_loss(yb, pb)))
+        samples["ece"].append(float(expected_calibration_error(yb, pb)))
+    ci = {}
+    for metric_name, vals in samples.items():
+        low, high = np.percentile(vals, [2.5, 97.5])
+        ci[metric_name] = [round(float(low), 4), round(float(high), 4)]
+    return ci
+
+
+def tune_model(
+    name: str,
+    estimator,
+    parameter_grid: dict,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    with_scaler: bool = False,
+):
     """Tune one tabular model with SMOTENC inside every CV training fold."""
     search = GridSearchCV(
-        estimator=smote_pipeline(estimator),
+        estimator=smote_pipeline(estimator, with_scaler=with_scaler),
         param_grid=parameter_grid,
         scoring="average_precision",
         cv=StratifiedKFold(CV_SPLITS, shuffle=True, random_state=RANDOM_STATE),
@@ -196,6 +280,14 @@ X_val, X_test, y_val, y_test = train_test_split(
 )
 print(f"📐 Split: train={len(X_train)}, validation={len(X_val)}, test={len(X_test)}")
 
+logreg_model, logreg_cv = tune_model(
+    "Logistic Regression (Baseline)",
+    LogisticRegression(max_iter=1000, random_state=RANDOM_STATE),
+    {"model__C": [0.1, 1.0, 10.0]},
+    X_train,
+    y_train,
+    with_scaler=True,
+)
 rf_model, rf_cv = tune_model(
     "Random Forest",
     RandomForestClassifier(random_state=RANDOM_STATE, n_jobs=1, class_weight=None),
@@ -215,9 +307,11 @@ xgb_model, xgb_cv = tune_model(
     y_train,
 )
 
-print("🎯 Kalibrasi probabilitas RF dan XGBoost...")
+print("🎯 Kalibrasi probabilitas Logistic Regression, RF, dan XGBoost...")
+logreg_calibrated = CalibratedClassifierCV(logreg_model, method="sigmoid", cv=3, n_jobs=-1)
 rf_calibrated = CalibratedClassifierCV(rf_model, method="sigmoid", cv=3, n_jobs=-1)
 xgb_calibrated = CalibratedClassifierCV(xgb_model, method="sigmoid", cv=3, n_jobs=-1)
+logreg_calibrated.fit(X_train, y_train)
 rf_calibrated.fit(X_train, y_train)
 xgb_calibrated.fit(X_train, y_train)
 
@@ -248,6 +342,7 @@ cnn_model.fit(
 cnn_model.save(MODELS_DIR / "model_cnn1d.h5")
 
 probabilities = {
+    "logreg": (logreg_calibrated.predict_proba(X_val)[:, 1], logreg_calibrated.predict_proba(X_test)[:, 1]),
     "rf": (rf_calibrated.predict_proba(X_val)[:, 1], rf_calibrated.predict_proba(X_test)[:, 1]),
     "xgb": (xgb_calibrated.predict_proba(X_val)[:, 1], xgb_calibrated.predict_proba(X_test)[:, 1]),
     "cnn1d": (
@@ -261,7 +356,9 @@ for key, (val_probability, test_probability) in probabilities.items():
     metrics[key] = {
         "validation": score_block(f"{key}:validation", y_val, val_probability, threshold),
         "test": score_block(f"{key}:test", y_test, test_probability, threshold),
+        "test_bootstrap_ci_95": bootstrap_ci(y_test, test_probability, threshold),
     }
+metrics["logreg"]["cv"] = logreg_cv
 metrics["rf"]["cv"] = rf_cv
 metrics["xgb"]["cv"] = xgb_cv
 
@@ -273,14 +370,16 @@ metrics["ensemble_average"] = {
     "test": score_block("ensemble_average:test", y_test, ensemble_test, ensemble_threshold),
 }
 
-best_model_key = max(("rf", "xgb", "cnn1d"), key=lambda key: metrics[key]["validation"]["pr_auc"] or -1.0)
+best_model_key = max(("logreg", "rf", "xgb", "cnn1d"), key=lambda key: metrics[key]["validation"]["pr_auc"] or -1.0)
 best_display_name = {
+    "logreg": "Logistic Regression (Baseline)",
     "rf": "Random Forest",
     "xgb": "Gradient Boosting (XGBoost)",
     "cnn1d": "1D-CNN (Deep Learning)",
 }[best_model_key]
 best = metrics[best_model_key]
 
+joblib.dump(logreg_calibrated, MODELS_DIR / "model_logreg.pkl")
 joblib.dump(rf_calibrated, MODELS_DIR / "model_rf.pkl")
 joblib.dump(xgb_calibrated, MODELS_DIR / "model_xgb.pkl")
 rf_tree = rf_model.named_steps["model"]
@@ -297,8 +396,16 @@ metrics_payload = {
         "smote": "SMOTENC inside each training fold; sampling_strategy=0.5",
         "selection_metric": "validation_pr_auc",
         "threshold_selection": "validation_f1_maximisation",
-        "calibration": "sigmoid CalibratedClassifierCV for RF and XGBoost",
+        "calibration": "sigmoid CalibratedClassifierCV for Logistic Regression, RF, and XGBoost; 1D-CNN evaluated uncalibrated",
+        "bootstrap_ci": "1000 resamples, 95% percentile interval on test set",
     },
+    "split_class_distribution": {
+        "full": split_class_summary(y),
+        "train": split_class_summary(y_train),
+        "validation": split_class_summary(y_val),
+        "test": split_class_summary(y_test),
+    },
+    "fold_class_distribution": compute_fold_class_distribution(X_train, y_train),
     "models": metrics,
     "best_model": {
         "metric_name": best_model_key,

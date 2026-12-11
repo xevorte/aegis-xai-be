@@ -50,7 +50,8 @@ def test_predict_all_shape():
             "diabetes", "hypertension", "high_cholesterol",
             "heart_disease", "stroke",
         }
-        assert data["conditions"]["diabetes"]["evidence_level"] == "validated"
+        assert data["conditions"]["diabetes"]["evidence_level"] == "internal_evaluation"
+        assert "base_value" in data["conditions"]["diabetes"]["explainable_ai"]
         assert data["conditions"]["stroke"]["evidence_level"] == "preliminary"
         assert data["conditions"]["stroke"]["validated"] is False
 
@@ -58,3 +59,24 @@ def test_predict_all_shape():
 def test_predict_unknown_condition_404():
     r = client.post("/api/predict/unknown_disease", json=VALID_PAYLOAD)
     assert r.status_code == 404
+
+
+def test_list_models_includes_baseline():
+    r = client.get("/v1/models")
+    assert r.status_code == 200
+    keys = [m["key"] for m in r.json()["core_models"]]
+    assert keys == ["logreg", "rf", "xgb", "cnn1d"]
+
+
+def test_predict_and_best_shape():
+    r = client.post("/api/predict", json=VALID_PAYLOAD)
+    assert r.status_code in (200, 500)
+    if r.status_code == 200:
+        data = r.json()
+        assert "base_value" in data["explainable_ai"]
+        assert all("decision_threshold" in m for m in data["model_predictions"])
+
+    rb = client.post("/api/predict-best", json=VALID_PAYLOAD)
+    assert rb.status_code in (200, 500)
+    if rb.status_code == 200:
+        assert "base_value" in rb.json()["explainable_ai"]

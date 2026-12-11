@@ -1,6 +1,6 @@
 # Aegis XAI Backend
 
-Backend FastAPI untuk skrining awal diabetes berbasis Diabetes Health Indicators Dataset dari CDC BRFSS. Eksperimen utama membandingkan tiga model: Random Forest, XGBoost, dan 1D-CNN. Sistem menyediakan skor model, penjelasan SHAP, simulasi counterfactual terbatas, dan metrik evaluasi internal.
+Backend FastAPI untuk skrining awal diabetes berbasis Diabetes Health Indicators Dataset dari CDC BRFSS. Eksperimen utama membandingkan tiga model inti (Random Forest, XGBoost, dan 1D-CNN tanpa kalibrasi) bersama baseline Logistic Regression. Sistem menyediakan skor model, penjelasan SHAP (termasuk `base_value`), simulasi counterfactual terbatas, dan metrik evaluasi internal (termasuk distribusi kelas per fold dan bootstrap 95% CI).
 
 Runtime yang didukung untuk konfigurasi dependency saat ini adalah **Python 3.13 pada Windows x64**.
 
@@ -12,6 +12,9 @@ python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
 python train.py
+# Skrip eksperimen revisi jurnal (dipisah per segmen, tanpa menimpa artefak RF/XGB/1D-CNN lama):
+#   scripts/revisi1/  -> evaluate_folds_logreg_and_ci.py, generate_shap_waterfall.py, benchmark_api_latency.py
+#   scripts/revisi2/  -> evaluate_ml_and_calibration.py, evaluate_xai_and_counterfactual.py, test_api_blackbox.py
 python -m uvicorn main:app --reload --port 8000
 ```
 
@@ -21,16 +24,17 @@ Training harus dijalankan ulang setelah perubahan metodologi. Backend membangun 
 
 Dataset dibagi secara stratified menjadi 70% training, 15% validation, dan 15% test. Test dikunci sampai seluruh pemilihan model selesai. Pada data training, RF dan XGBoost dituning menggunakan GridSearch dengan Stratified 5-Fold Cross Validation. SMOTENC berada di dalam pipeline sehingga hanya diterapkan pada bagian training setiap fold. Fitur biner dan ordinal diperlakukan sebagai categorical; BMI, MentHlth, dan PhysHlth diperlakukan sebagai continuous.
 
-Model dipilih berdasarkan PR-AUC validation. Threshold dipilih pada validation dengan memaksimalkan F1, lalu dipakai untuk pelaporan test. RF dan XGBoost dikalibrasi dengan sigmoid `CalibratedClassifierCV`. Metrik yang disimpan mencakup accuracy, precision, recall, F1, ROC-AUC, PR-AUC, Brier score, ECE, confusion matrix, dan threshold.
+Model dipilih berdasarkan PR-AUC validation. Threshold dipilih pada validation dengan memaksimalkan F1, lalu dipakai untuk pelaporan test. Logistic Regression (baseline), RF, dan XGBoost dikalibrasi dengan sigmoid `CalibratedClassifierCV`, sedangkan 1D-CNN sengaja dievaluasi tanpa kalibrasi pascapelatihan (*uncalibrated*). Metrik yang disimpan mencakup accuracy, precision, recall, F1, ROC-AUC, PR-AUC, Brier score, ECE, confusion matrix, threshold, distribusi kelas per fold, dan bootstrap 95% CI.
 
 1D-CNN dilatih pada data training yang diproses SMOTENC dan dievaluasi pada validation/test yang tidak disentuh SMOTENC. Model ini menjadi pembanding deep learning, sedangkan model terbaik ditentukan oleh PR-AUC validation.
 
 ## Endpoint
 
 - `GET /health` — status artefak model dan model terbaik.
-- `POST /api/predict` — tiga model, ensemble rata-rata, voting, dan SHAP.
-- `POST /api/predict-lite` — tiga model tanpa SHAP untuk What-If.
-- `POST /api/predict-best` — satu model terbaik berdasarkan PR-AUC validation.
+- `GET /v1/models` — daftar model inti dan model kondisi tambahan beserta status pemuatannya.
+- `POST /api/predict` — tiga model inti (dengan `decision_threshold` masing-masing), baseline Logistic Regression (`baseline_prediction`), ensemble rata-rata, voting, dan SHAP (dengan `base_value`).
+- `POST /api/predict-lite` — tiga model inti + baseline Logistic Regression tanpa SHAP untuk What-If.
+- `POST /api/predict-best` — satu model terbaik berdasarkan PR-AUC validation + SHAP (`base_value`).
 - `POST /api/counterfactual` — simulasi perubahan minimal pada fitur yang dapat diubah.
 - `POST /api/predict-all` — diabetes internal evaluation dan empat kondisi tambahan preliminary bila artefaknya tersedia.
 - `POST /api/predict/{condition}` — satu kondisi.

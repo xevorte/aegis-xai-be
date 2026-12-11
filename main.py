@@ -1,5 +1,6 @@
 import json
 import logging
+import warnings
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import shap
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sklearn.exceptions import InconsistentVersionWarning
 from sklearn.model_selection import train_test_split
 import tensorflow as tf
 
@@ -97,9 +99,10 @@ def _load_primary_shap_explainer():
 async def lifespan(app: FastAPI):
     logger.info("🚀 Loading model & scaler ke memori dari %s ...", MODELS_DIR)
     _load_one("scaler", "scaler.pkl", joblib.load)
+    _load_one("logreg", "model_logreg.pkl", joblib.load)
     _load_one("rf", "model_rf.pkl", joblib.load)
     _load_one("xgb", "model_xgb.pkl", joblib.load)
-    _load_one("cnn1d", "model_cnn1d.h5", tf.keras.models.load_model)
+    _load_one("cnn1d", "model_cnn1d.h5", lambda p: tf.keras.models.load_model(p, compile=False))
     # SHAP utama menjelaskan probabilitas terkalibrasi dari model XGBoost.
     _load_primary_shap_explainer()
     missing = {"scaler", "rf", "xgb", "cnn1d"} - models.keys()
@@ -187,11 +190,13 @@ best_model_key: str = DEFAULT_BEST_MODEL_KEY
 best_model_display_name: str = DEFAULT_BEST_MODEL_NAME
 best_model_metrics: dict | None = None
 METRIC_TO_DISPLAY = {
+    "logreg": "Logistic Regression (Baseline)",
     "rf": "Random Forest",
     "xgb": "Gradient Boosting (XGBoost)",
     "cnn1d": "1D-CNN (Deep Learning)",
 }
 decision_threshold: float = 0.5
+model_thresholds: dict[str, float] = {}
 
 # ----------------------------------------------------
 # MULTI-KONDISI (INDIKATIF)
@@ -248,8 +253,8 @@ SCORE_NOTE = "Skor model 0-100; bukan probabilitas medis terkalibrasi."
 
 
 def _load_best_model_config():
-    """Baca best_model dari metrics.json; fallback ke XGBoost bila belum ada."""
-    global best_model_key, best_model_display_name, best_model_metrics, decision_threshold
+    """Baca best_model dan threshold tiap model dari metrics.json; fallback ke XGBoost bila belum ada."""
+    global best_model_key, best_model_display_name, best_model_metrics, decision_threshold, model_thresholds
     metrics_path = MODELS_DIR / "metrics.json"
     if not metrics_path.exists():
         logger.warning("⚠️ metrics.json belum ada, best model fallback ke %s. Jalankan train.py untuk pemilihan otomatis.", DEFAULT_BEST_MODEL_NAME)
@@ -260,6 +265,12 @@ def _load_best_model_config():
         if protocol.get("validation_fraction") != 0.15:
             logger.warning("Metrik lama terdeteksi; jalankan ulang train.py untuk evaluasi 70/15/15.")
             return
+        loaded_thresholds = {}
+        for mkey, mval in data.get("models", {}).items():
+            t = mval.get("validation", {}).get("decision_threshold")
+            if t is not None:
+                loaded_thresholds[mkey] = float(t)
+        model_thresholds = loaded_thresholds
         entry = data.get("best_model")
         if entry and entry.get("key") in METRIC_TO_DISPLAY and entry.get("selection_metric") == "validation_pr_auc":
             best_model_key = entry["key"]
@@ -344,12 +355,15 @@ def _require_models():
 
 
 def _run_three_models(input_df: pd.DataFrame, input_scaled: np.ndarray) -> dict:
-    """Inferensi tiga model inti dan mengembalikan skor model."""
+    """Inferensi tiga model inti (plus baseline Logistic Regression jika tersedia)."""
     prob_rf = float(models["rf"].predict_proba(input_df)[0][1])
     prob_xgb = float(models["xgb"].predict_proba(input_df)[0][1])
     input_cnn = input_scaled.reshape((1, input_scaled.shape[1], 1))
     prob_cnn = float(models["cnn1d"].predict(input_cnn, verbose=0)[0][0])
-    return {"rf": prob_rf, "xgb": prob_xgb, "cnn1d": prob_cnn}
+    result = {"rf": prob_rf, "xgb": prob_xgb, "cnn1d": prob_cnn}
+    if "logreg" in models:
+        result["logreg"] = float(models["logreg"].predict_proba(input_df)[0][1])
+    return result
 
 
 def _predict_single(model_key: str, input_df: pd.DataFrame, input_scaled: np.ndarray) -> float:
@@ -390,7 +404,10 @@ def _load_multi_models():
             continue
         try:
             meta = json.loads(metrics_path.read_text())
-            model = joblib.load(str(model_path))
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
+                warnings.filterwarnings("ignore", category=UserWarning, module=r"xgboost\.core")
+                model = joblib.load(str(model_path))
             models["multi"][cond] = {
                 "model": model,
                 "features": meta["features"],
@@ -422,14 +439,15 @@ def _require_multi_model(condition: str):
 
 
 def _compute_shap_generic(explainer, input_df: pd.DataFrame, feature_names: list[str]):
-    """Hitung SHAP untuk explainer + daftar fitur tertentu.
+    """Hitung SHAP + base_value untuk explainer dan daftar fitur tertentu.
 
-    Mengembalikan feature_importance_sorted | None. Tidak pernah raise
-    agar endpoint prediksi tetap memberi hasil walau XAI gagal.
+    Mengembalikan (feature_importance_sorted, base_value) atau (None, None).
+    Tidak pernah raise agar endpoint prediksi tetap memberi hasil walau XAI gagal.
     """
     if explainer is None:
         logger.warning("SHAP explainer tidak tersedia, XAI dilewati.")
-        return None
+        return None, None
+    base_value = None
     try:
         # API baru (shap >= 0.41): explainer(X) -> Explanation
         explanation = explainer(input_df)
@@ -443,6 +461,11 @@ def _compute_shap_generic(explainer, input_df: pd.DataFrame, feature_names: list
             shap_array = values
         if shap_array.ndim > 1:
             shap_array = shap_array[:, -1]
+        bv = np.asarray(explanation.base_values)
+        if bv.ndim == 2:
+            base_value = float(bv[0, -1])
+        elif bv.size > 0:
+            base_value = float(bv.ravel()[0])
     except Exception as e_new:
         logger.warning("SHAP API baru gagal (%s), coba API lama...", e_new)
         try:
@@ -453,9 +476,13 @@ def _compute_shap_generic(explainer, input_df: pd.DataFrame, feature_names: list
             else:
                 arr = np.asarray(shap_vals)
                 shap_array = arr[0] if arr.ndim >= 2 else arr
+            ev = getattr(explainer, "expected_value", None)
+            if ev is not None:
+                ev_arr = np.asarray(ev).ravel()
+                base_value = float(ev_arr[1] if ev_arr.size > 1 else ev_arr[0])
         except Exception as e_old:
             logger.warning("SHAP API lama juga gagal (%s). XAI dilewati.", e_old)
-            return None
+            return None, None
 
     total_shap = float(np.sum(np.abs(shap_array))) + 1e-6
     feature_importance = []
@@ -467,7 +494,7 @@ def _compute_shap_generic(explainer, input_df: pd.DataFrame, feature_names: list
             "impact_percent": impact_pct,
         })
     feature_importance.sort(key=lambda x: abs(x["shap_value"]), reverse=True)
-    return feature_importance
+    return feature_importance, (round(base_value, 6) if base_value is not None else None)
 
 
 def _compute_shap(input_df: pd.DataFrame):
@@ -479,7 +506,7 @@ def _shap_for_condition(condition: str, input_df: pd.DataFrame):
     """SHAP untuk model multi-kondisi (TreeExplainer in-memory)."""
     entry = models.get("multi", {}).get(condition)
     if entry is None:
-        return None
+        return None, None
     df_cond = input_df[entry["features"]]
     return _compute_shap_generic(
         models.get("multi_explainers", {}).get(condition), df_cond, entry["features"]
@@ -514,33 +541,50 @@ def predict_health_risk(payload: HealthScreeningInput):
     avg_risk_probability, final_diagnosis = _build_summary(all_probs)
 
     # 3. Kalkulasi SHAP Values (opsional, tidak menggagalkan diagnosis)
-    feature_importance = _compute_shap(input_df)
+    feature_importance, base_value = _compute_shap(input_df)
     if feature_importance is None:
         feature_importance = []
         xai_sentences = ["Modul penjelasan (XAI) tidak tersedia saat ini, namun skor diagnosis tetap valid."]
     else:
         xai_sentences = generate_xai_recommendations(feature_importance, input_dict)
 
+    rf_thresh = model_thresholds.get("rf", decision_threshold)
+    xgb_thresh = model_thresholds.get("xgb", decision_threshold)
+    cnn_thresh = model_thresholds.get("cnn1d", decision_threshold)
+    risk_votes = sum(
+        1 for p, t in ((probs["rf"], rf_thresh), (probs["xgb"], xgb_thresh), (probs["cnn1d"], cnn_thresh)) if p >= t
+    )
+
     # 4. Susun Respons JSON (kontrak untuk FE Next.js + PDF)
-    return {
+    response = {
         "status": "success",
         "summary": {
             "final_diagnosis": final_diagnosis,
             "overall_risk_score_percent": round(avg_risk_probability * 100, 2),
             "score_note": SCORE_NOTE,
-            "consensus_voting": f"{sum(1 for p in all_probs if p >= decision_threshold)} dari 3 model mendeteksi risiko."
+            "consensus_voting": f"{risk_votes} dari 3 model mendeteksi risiko."
         },
         "model_predictions": [
-            {"model_name": "Random Forest", "risk_probability": round(probs["rf"] * 100, 2), "prediction": "Berisiko" if probs["rf"] >= decision_threshold else "Aman"},
-            {"model_name": "Gradient Boosting (XGBoost)", "risk_probability": round(probs["xgb"] * 100, 2), "prediction": "Berisiko" if probs["xgb"] >= decision_threshold else "Aman"},
-            {"model_name": "1D-CNN (Deep Learning)", "risk_probability": round(probs["cnn1d"] * 100, 2), "prediction": "Berisiko" if probs["cnn1d"] >= decision_threshold else "Aman"}
+            {"model_name": "Random Forest", "risk_probability": round(probs["rf"] * 100, 2), "decision_threshold": rf_thresh, "prediction": "Berisiko" if probs["rf"] >= rf_thresh else "Aman"},
+            {"model_name": "Gradient Boosting (XGBoost)", "risk_probability": round(probs["xgb"] * 100, 2), "decision_threshold": xgb_thresh, "prediction": "Berisiko" if probs["xgb"] >= xgb_thresh else "Aman"},
+            {"model_name": "1D-CNN (Deep Learning)", "risk_probability": round(probs["cnn1d"] * 100, 2), "decision_threshold": cnn_thresh, "prediction": "Berisiko" if probs["cnn1d"] >= cnn_thresh else "Aman"}
         ],
         "explainable_ai": {
             "xai_basis_model": METRIC_TO_DISPLAY.get("xgb", "Gradient Boosting (XGBoost)"),
+            "base_value": base_value,
             "top_contributing_features": feature_importance[:5],
             "narrative_recommendations": xai_sentences
         }
     }
+    if "logreg" in probs:
+        lr_thresh = model_thresholds.get("logreg", decision_threshold)
+        response["baseline_prediction"] = {
+            "model_name": "Logistic Regression (Baseline)",
+            "risk_probability": round(probs["logreg"] * 100, 2),
+            "decision_threshold": lr_thresh,
+            "prediction": "Berisiko" if probs["logreg"] >= lr_thresh else "Aman",
+        }
+    return response
 
 
 @app.post("/api/predict-lite")
@@ -553,13 +597,19 @@ def predict_lite(payload: HealthScreeningInput):
     probs = _run_three_models(input_df, input_scaled)
     all_probs = [probs["rf"], probs["xgb"], probs["cnn1d"]]
     avg_risk, diagnosis = _build_summary(all_probs)
-    return {
+    rf_thresh = model_thresholds.get("rf", decision_threshold)
+    xgb_thresh = model_thresholds.get("xgb", decision_threshold)
+    cnn_thresh = model_thresholds.get("cnn1d", decision_threshold)
+    risk_votes = sum(
+        1 for p, t in ((probs["rf"], rf_thresh), (probs["xgb"], xgb_thresh), (probs["cnn1d"], cnn_thresh)) if p >= t
+    )
+    response = {
         "status": "success",
         "summary": {
             "final_diagnosis": diagnosis,
             "overall_risk_score_percent": round(avg_risk * 100, 2),
             "score_note": SCORE_NOTE,
-            "consensus_voting": f"{sum(1 for p in all_probs if p >= decision_threshold)} dari 3 model mendeteksi risiko."
+            "consensus_voting": f"{risk_votes} dari 3 model mendeteksi risiko."
         },
         "model_predictions": [
             {"model_name": "Random Forest", "risk_probability": round(probs["rf"] * 100, 2)},
@@ -567,6 +617,12 @@ def predict_lite(payload: HealthScreeningInput):
             {"model_name": "1D-CNN (Deep Learning)", "risk_probability": round(probs["cnn1d"] * 100, 2)},
         ],
     }
+    if "logreg" in probs:
+        response["baseline_prediction"] = {
+            "model_name": "Logistic Regression (Baseline)",
+            "risk_probability": round(probs["logreg"] * 100, 2),
+        }
+    return response
 
 
 @app.get("/api/metrics")
@@ -604,7 +660,7 @@ def predict_best(payload: HealthScreeningInput):
     threshold = (best_model_metrics or {}).get("decision_threshold", decision_threshold)
     diagnosis = "BERISIKO DIABETES" if prob >= threshold else "TIDAK BERISIKO"
 
-    feature_importance = _compute_shap(input_df)
+    feature_importance, base_value = _compute_shap(input_df)
     if feature_importance is None:
         feature_importance = []
         xai_sentences = ["Modul penjelasan (XAI) tidak tersedia saat ini, namun skor diagnosis tetap valid."]
@@ -627,6 +683,7 @@ def predict_best(payload: HealthScreeningInput):
         },
         "explainable_ai": {
             "xai_basis_model": METRIC_TO_DISPLAY.get("xgb", "Gradient Boosting (XGBoost)"),
+            "base_value": base_value,
             "top_contributing_features": feature_importance[:5],
             "narrative_recommendations": xai_sentences,
         },
@@ -721,14 +778,21 @@ def _diabetes_condition_block(input_dict: dict, input_df: pd.DataFrame, input_sc
     all_probs = [probs["rf"], probs["xgb"], probs["cnn1d"]]
     avg_risk, diagnosis = _build_summary(all_probs)
 
-    feature_importance = _compute_shap(input_df)
+    feature_importance, base_value = _compute_shap(input_df)
     if feature_importance is None:
         feature_importance = []
         xai_sentences = ["Modul penjelasan (XAI) tidak tersedia saat ini, namun skor diagnosis tetap valid."]
     else:
         xai_sentences = generate_xai_recommendations(feature_importance, input_dict)
 
-    return {
+    rf_thresh = model_thresholds.get("rf", decision_threshold)
+    xgb_thresh = model_thresholds.get("xgb", decision_threshold)
+    cnn_thresh = model_thresholds.get("cnn1d", decision_threshold)
+    risk_votes = sum(
+        1 for p, t in ((probs["rf"], rf_thresh), (probs["xgb"], xgb_thresh), (probs["cnn1d"], cnn_thresh)) if p >= t
+    )
+
+    block = {
         "condition": "diabetes",
         "display_name": "Diabetes",
         "diagnosis": diagnosis,
@@ -745,21 +809,30 @@ def _diabetes_condition_block(input_dict: dict, input_df: pd.DataFrame, input_sc
             "test_ece": (best_model_metrics or {}).get("test_ece"),
             "metrics_note": "Metrik dipilih dari validation dan dilaporkan pada test internal.",
         },
-        "consensus": f"{sum(1 for p in all_probs if p >= decision_threshold)} dari 3 model mendeteksi risiko.",
+        "consensus": f"{risk_votes} dari 3 model mendeteksi risiko.",
         "models": [
-            {"model_name": "Random Forest", "risk_probability": round(probs["rf"] * 100, 2)},
-            {"model_name": "Gradient Boosting (XGBoost)", "risk_probability": round(probs["xgb"] * 100, 2)},
-            {"model_name": "1D-CNN (Deep Learning)", "risk_probability": round(probs["cnn1d"] * 100, 2)},
+            {"model_name": "Random Forest", "risk_probability": round(probs["rf"] * 100, 2), "decision_threshold": rf_thresh},
+            {"model_name": "Gradient Boosting (XGBoost)", "risk_probability": round(probs["xgb"] * 100, 2), "decision_threshold": xgb_thresh},
+            {"model_name": "1D-CNN (Deep Learning)", "risk_probability": round(probs["cnn1d"] * 100, 2), "decision_threshold": cnn_thresh},
         ],
         "evidence_level": "internal_evaluation",
         "validated": False,
         "disclaimer": f"{DISCLAIMER_INTERNAL} {DISCLAIMER_BASE}",
         "explainable_ai": {
             "xai_basis_model": METRIC_TO_DISPLAY.get("xgb", "Gradient Boosting (XGBoost)"),
+            "base_value": base_value,
             "top_contributing_features": feature_importance[:5],
             "narrative_recommendations": xai_sentences,
         },
     }
+    if "logreg" in probs:
+        lr_thresh = model_thresholds.get("logreg", decision_threshold)
+        block["baseline_prediction"] = {
+            "model_name": "Logistic Regression (Baseline)",
+            "risk_probability": round(probs["logreg"] * 100, 2),
+            "decision_threshold": lr_thresh,
+        }
+    return block
 
 
 def _multi_condition_block(condition: str, input_dict: dict, input_df: pd.DataFrame) -> dict:
@@ -772,7 +845,7 @@ def _multi_condition_block(condition: str, input_dict: dict, input_df: pd.DataFr
     prob = float(entry["model"].predict_proba(df_cond)[0][1])
     diagnosis = "INDIKASI RISIKO" if prob >= 0.5 else "RISIKO RENDAH"
 
-    feature_importance = _shap_for_condition(condition, input_df)
+    feature_importance, base_value = _shap_for_condition(condition, input_df)
     if feature_importance is None:
         feature_importance = []
         xai_sentences = ["Modul penjelasan (XAI) tidak tersedia saat ini, namun skor indikasi tetap valid."]
@@ -800,6 +873,7 @@ def _multi_condition_block(condition: str, input_dict: dict, input_df: pd.DataFr
         "disclaimer": f"{DISCLAIMER_PRELIMINARY} {DISCLAIMER_INTERNAL} {DISCLAIMER_BASE}",
         "explainable_ai": {
             "xai_basis_model": best.get("display_name", "?"),
+            "base_value": base_value,
             "top_contributing_features": feature_importance[:5],
             "narrative_recommendations": xai_sentences,
         },
@@ -872,10 +946,47 @@ def predict_one_condition(condition: str, payload: HealthScreeningInput):
     return {"status": "success", "input_echo": input_dict, **block}
 
 
+@app.get("/v1/models")
+def list_models():
+    """Daftar model yang tersedia di server beserta status pemuatannya."""
+    core_models = [
+        {
+            "key": key,
+            "display_name": METRIC_TO_DISPLAY[key],
+            "loaded": key in models,
+            "is_best": key == best_model_key,
+            "decision_threshold": model_thresholds.get(key),
+        }
+        for key in ("logreg", "rf", "xgb", "cnn1d")
+    ]
+    multi_models = []
+    for cond in MULTI_CONDITIONS:
+        entry = models.get("multi", {}).get(cond)
+        meta = CONDITION_META[cond]
+        best = (entry or {}).get("best_model", {})
+        multi_models.append({
+            "condition": cond,
+            "display_name": meta["display_name"],
+            "evidence_level": meta["evidence_level"],
+            "validated": meta["validated"],
+            "loaded": entry is not None,
+            "best_model_key": best.get("key"),
+            "best_model_display_name": best.get("display_name"),
+        })
+    return {
+        "status": "success",
+        "best_model": {
+            "key": best_model_key,
+            "display_name": best_model_display_name,
+        },
+        "core_models": core_models,
+        "multi_condition_models": multi_models,
+    }
+
 
 @app.get("/health")
 def health_check():
-    loaded = sorted(k for k in models if k in REQUIRED_PREDICT_KEYS or k == "explainer")
+    loaded = sorted(k for k in models if k in REQUIRED_PREDICT_KEYS or k in {"logreg", "explainer"})
     multi_status = {}
     for cond in MULTI_CONDITIONS:
         entry = models.get("multi", {}).get(cond)
